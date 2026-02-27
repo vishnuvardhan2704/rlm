@@ -1,0 +1,60 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "fast-rlm"
+version = "0.1.13"
+description = "Light-dependency, Feature-Rich Implementation of Recursive Language Models"
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = [
+    "pyyaml>=6.0",
+]
+
+[project.urls]
+Documentation = "https://avbiswas.github.io/fast-rlm/"
+Repository = "https://github.com/avbiswas/fast-rlm"
+"Original Paper" = "https://arxiv.org/abs/2512.24601"
+
+[project.optional-dependencies]
+benchmarks = [
+    "datasets==3.6.0",
+]
+
+[project.scripts]
+fast-rlm-log = "fast_rlm._cli:view_log"
+
+[tool.hatch.build.targets.sdist]
+exclude = [
+    ".venv",
+    ".jj",
+    ".claude",
+    "node_modules",
+    "tui_log_viewer/node_modules",
+    "logs",
+    "sample_logs",
+    "dist",
+    "__pycache__",
+    "*.egg-info",
+    "images",
+    "benchmarks",
+    "uv.lock",
+    "docs",
+    "mkdocs.yml",
+    "examples/*",
+    "scripts/*",
+]
+
+[tool.hatch.build.targets.wheel]
+packages = ["fast_rlm"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src" = "fast_rlm/_engine/src"
+"deno.json" = "fast_rlm/_engine/deno.json"
+"deno.lock" = "fast_rlm/_engine/deno.lock"
+"rlm_config.yaml" = "fast_rlm/_engine/rlm_config.yaml"
+"tui_log_viewer/src" = "fast_rlm/_engine/tui_log_viewer/src"
+"tui_log_viewer/package.json" = "fast_rlm/_engine/tui_log_viewer/package.json"
+"tui_log_viewer/tsconfig.json" = "fast_rlm/_engine/tui_log_viewer/tsconfig.json"
+"tui_log_viewer/bun.lock" = "fast_rlm/_engine/tui_log_viewer/bun.lock"
