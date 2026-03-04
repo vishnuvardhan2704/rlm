@@ -54,7 +54,6 @@ Thumbs.db
 *.swo
 
 # Project specific — runtime output
-logs/
 data/
 
 # Project specific — user-local files (not part of the distributed package)
