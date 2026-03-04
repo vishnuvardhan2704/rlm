@@ -99,6 +99,10 @@ def run(
     _check_deno()
     engine_dir = _find_engine_dir()
 
+    # Debug: show which endpoints will be used
+    print(f"🔧 [_runner] RLM_MODEL_BASE_URL = {os.environ.get('RLM_MODEL_BASE_URL', 'NOT SET')}")
+    print(f"🔧 [_runner] RLM_SUB_MODEL_BASE_URL = {os.environ.get('RLM_SUB_MODEL_BASE_URL', 'NOT SET')}")
+
     output_file = tempfile.mktemp(suffix=".json")
     log_dir = os.path.join(os.getcwd(), "logs")
 
@@ -131,11 +135,15 @@ def run(
             with open(default_config_path) as f:
                 defaults = yaml.safe_load(f) or {}
         merged = {**defaults, **config}
+        print(f"🔧 [_runner] merged config: primary_agent={merged.get('primary_agent')}, sub_agent={merged.get('sub_agent')}")
 
         config_tmpfile = tempfile.mktemp(suffix=".yaml")
         with open(config_tmpfile, "w") as f:
             yaml.dump(merged, f)
         cmd += ["--config", config_tmpfile]
+
+        # Also print the full command for debugging
+        print(f"🔧 [_runner] cmd: {' '.join(cmd)}")
 
     try:
         result = subprocess.run(

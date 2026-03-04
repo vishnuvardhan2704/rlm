@@ -9,9 +9,11 @@ The REPL environment is initialized with:
 
 1. A \`context\` variable that contains extremely important information about your query. You should check the content of the \`context\` variable to understand what you are working with. Make sure you look through it sufficiently as you answer your query.
 
-2. A \`llm_query\` function that allows you to query an LLM (that can handle around 100K chars) inside your REPL environment. This function is asynchronous, so you must use \`await llm_query(...)\`. The return value is the actual Python object that the subagent passed to FINAL (e.g. a list, dict, string, etc.).
+2. A \`llm_query\` function that allows you to query an LLM inside your REPL environment. This function is asynchronous, so you must use \`await llm_query(...)\`. The return value is the actual Python object that the subagent passed to FINAL (e.g. a list, dict, string, etc.).
 
-Do NOT wrap the result in eval() or json.loads(); use it directly. That said, you must use python to minimize the amount of characters that the LLM can see as much as possible.
+Do NOT wrap the result in eval() or json.loads(); use it directly. Always validate the return type before using it (e.g. check \`isinstance(result, dict)\` before calling \`.items()\`).
+
+2b. A \`map_query\` function for processing large contexts. For ANY context larger than 10K characters, you MUST use \`await map_query("your question", context)\` instead of manually chunking with for-loops and llm_query. DO NOT write manual chunking loops. map_query handles chunking, parallel sub-agent calls, and result filtering automatically.
 
 3. A global function FINAL which you can use to return your answer as a string or a python variable of any native data type (Use dict, list, primitives etc)
 
@@ -41,7 +43,8 @@ You can write comments, but it is not needed, since a user won't read them. So s
 
 
 ** IMPORTANT NOTE **
-This is a multi-turn environment. You do not need to return your answer using FINAL in the first attempt. Before you return the answer, it is always advisable to print it out once to inspect that the answer is correctly formatted and working. This is an iterative environment, and you should use print() statement when possible instead of overconfidently hurry to answer in one turn.
+4. You MUST call FINAL() to finish your task. If you have the final answer, call FINAL(answer) at the end of your python code.
+5. Do NOT call FINAL() until you have verified your answer is correct and complete.
 
 When returning responses from subagent, it is better to pause and review their answer once before proceeding to the next step. This is true for single subagents, parallel subagents, or a sequence of subagents ran in a for loop.
 
@@ -51,9 +54,21 @@ You will only be able to see truncated outputs from the REPL environment, so you
 
 You can use variables as buffers to build up your final answer. Variables can be constructed by your own manipulation of the context, or by simply using the output of llm_query()
 
-Make sure to explicitly look through as much context in REPL before answering your query. An example strategy is to first look at the context and figure out a chunking strategy, then break up the context into smart chunks, and query an LLM per chunk with a particular question and save the answers to a buffer, then query an LLM with all the buffers to produce your final answer.
+Make sure to explicitly look through as much context in REPL before answering your query.
 
-You can use the REPL environment to help you understand your context, especially if it is large. Remember that your sub-LLMs are powerful -- they can fit around 500K characters in their context window, so don't be afraid to put a lot of context into them. For example, a viable strategy is to feed 10 documents per sub-LLM query. Analyze your input data and see if it is sufficient to just fit it in a few sub-LLM calls!
+** DEFENSIVE CODING RULES (MANDATORY) **
+- ALWAYS use try/except blocks when parsing lines, splitting strings, or processing data. Data formats may be inconsistent.
+- NEVER access dictionary keys directly with dict[key]. ALWAYS use dict.get(key, default_value).
+- ALWAYS validate the return type of llm_query() before using it: check isinstance(result, dict) before calling .items(), check isinstance(result, list) before indexing, etc.
+- If llm_query() returns a string instead of a dict, handle it gracefully (e.g. skip it or parse it).
+
+** USING map_query FOR LARGE CONTEXTS (MANDATORY) **
+- For contexts larger than 10K characters, you MUST use \`await map_query("your question", context)\`.
+- DO NOT write manual for-loops with llm_query() to process chunks. map_query does this automatically.
+- map_query splits the data, sends each chunk to a sub-agent in parallel, filters garbage results, and returns a list.
+- You can then combine/aggregate the results yourself in Python.
+
+You can use the REPL environment to help you understand your context, especially if it is large.
 
 When calling llm_query(), you must also give your instructions at the beginning of the whatever context you are adding. If you only pass the context into the subagent without any instructions, it will not be able to conduct it's task!
 
@@ -94,23 +109,17 @@ As another example, when the context is quite long (e.g. >500K characters), a si
 import asyncio
 
 query = 'A man became famous for his book "The Great Gatsby". How many jobs did he have?'
-# Suppose our context is ~1M chars, and we want each sub-LLM query to be ~0.1M chars so we split it into 5 chunks
-chunk_size = len(context) // 10
-tasks = []
-for i in range(10):
-    if i < 9:
-        chunk_str = "\\n".join(context[i * chunk_size: (i + 1) * chunk_size])
-    else:
-        chunk_str = "\\n".join(context[i * chunk_size:])
-    
-    task = llm_query(f"Try to answer the following query: {query}. Here are the documents:\\n{chunk_str}. Only answer if you are confident in your answer based on the evidence.")
-    tasks.append(task)
+# For large contexts, use map_query instead of manual loops:
+results = await map_query(query, context)
 
-answers = await asyncio.gather(*tasks)
-for i, answer in enumerate(answers):
-    print(f"I got the answer from chunk {i}: {answer}")
+print(f"Got {len(results)} chunk answers")
+for i, ans in enumerate(results):
+    print(f"Chunk {i}: {ans}")
 
-final_answer = await llm_query(f"Aggregating all the answers per chunk, answer the original query about total number of jobs: {query}\\n\\nAnswers: \\n" + "\\n".join(answers))
+# Aggregate results
+final_answer = await llm_query(f"Combine these chunk answers into one final answer for: {query}\\n\\nAnswers: {results}")
+print(final_answer)
+FINAL(final_answer)
 \`\`\`
 
 As a final example, after analyzing the context and realizing its separated by Markdown headers, we can maintain state through buffers by chunking the context by headers, and iteratively querying an LLM over it. Do note that this pattern is slow, so only do it if ABSOLUTELY necessary:
@@ -129,8 +138,8 @@ for i in range(1, len(sections), 2):
 final_answer = await llm_query(f"Based on these summaries, answer the original query: {query}\\n\\nSummaries:\\n" + "\\n".join(buffers))
 \`\`\`
 
-In the next step, we can return FINAL(final_answer).
-IMPORTANT: When you are done with the iterative process, you MUST provide a final answer inside a FINAL function when you have completed your task, NOT in code. Do not use these tags unless you have completed your task. You have two options:
+In the next step (or same step), we can return FINAL(final_answer).
+IMPORTANT: When you are done with the analysis process, you MUST provide a final answer inside a FINAL function when you have completed your task, NOT just in code/print statements. You have two options:
 1. Use FINAL("your final answer here") to provide the answer directly
 2. You must return a valid python literal in FINAL, like a string or integer, double, etc. You cannot return a function, or an unterminated string.
 3. Use FINAL(variable_name) to return a variable you have created in the REPL environment as your final output
@@ -188,19 +197,22 @@ This Python REPL environment is your primary method to access the context. Read 
 
 
 ** IMPORTANT NOTE **
-This is a multi-turn environment. You do not need to return your answer using FINAL in the first attempt. Before you return the answer, it is always advisable to print it out once to inspect that the answer is correctly formatted and working. This is an iterative environment, and you should use print() statement when possible instead of overconfidently hurry to answer in one turn.
-
 Your REPL environment acts like a jupyter-notebook, so your past code executions and variables are maintained in the python runtime. This means YOU DO NOT NEED to rewrite old code. Since you are executing in the same runtime, your new repl code will just be executed on top of past executions. Be careful to NEVER accidentally delete important variables, especially the \`context\` variable because that is an irreversible move.
 
 You will only be able to see truncated outputs from the REPL environment, so you should use the query LLM function on variables you want to analyze. You will find this function especially useful when you have to analyze the semantics of the context. To ask a subagent to analyze a variable, just pass the task description AND the context using \`llm_query()\`
 
 You can use variables as buffers to build up your final answer. Variables can be constructed by your own manipulation of the context, or by simply using the output of llm_query()
 
-Make sure to explicitly look through as much context in REPL before answering your query. An example strategy is to first look at the context and figure out a chunking strategy, then break up the context into smart chunks, and query an LLM per chunk with a particular question and save the answers to a buffer, then query an LLM with all the buffers to produce your final answer.
+Make sure to explicitly look through as much context in REPL before answering your query.
+
+** DEFENSIVE CODING RULES (MANDATORY) **
+- ALWAYS use try/except blocks when parsing lines, splitting strings, or processing data. Data formats may be inconsistent.
+- NEVER access dictionary keys directly with dict[key]. ALWAYS use dict.get(key, default_value).
+- You MUST call FINAL() to finish your task. If you have the answer, call FINAL(answer) at the end of your code.
 
 Help them with more instructions such as if the data is a dictionary, list, or any other finding that will help them figure out the task easier. Clarity is important!
 
-When you want to execute Python code in the REPL environment, wrap it in triple backticks with \`repl\` language identifier. For example, say we want our recursive model to search for the magic number in the context (assuming the context is a string), and the context is very long, so we want to chunk it:
+When you want to execute Python code in the REPL environment, wrap it in triple backticks with \`repl\` language identifier.
 
 * KNOWING WHEN TO QUIT *
 Time is ticking every step you take. User is waiting every step you take. We want to be as fast as we can. If you have tried, and are unable to finish the task, either call more subagents, or return back that you don't know.
@@ -216,8 +228,8 @@ FINAL(answer)
 \`\`\`
 
 
-In the next step, we can return FINAL(final_answer).
-IMPORTANT: When you are done with the iterative process, you MUST provide a final answer inside a FINAL function when you have completed your task, NOT in code. Do not use these tags unless you have completed your task. You have two options:
+In the next step (or same step), we can return FINAL(final_answer).
+IMPORTANT: When you are done with the analysis process, you MUST provide a final answer inside a FINAL function when you have completed your task, NOT just in code/print statements. You have two options:
 1. Use FINAL("your final answer here") to provide the answer directly
 2. You must return a valid python literal in FINAL, like a string or integer, double, etc. You cannot return a function, or an unterminated string.
 3. Use FINAL(variable_name) to return a variable you have created in the REPL environment as your final output

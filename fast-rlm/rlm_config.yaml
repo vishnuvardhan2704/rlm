@@ -1,9 +1,11 @@
-max_calls_per_subagent: 20
+max_calls_per_subagent: 10
 max_depth: 3
 truncate_len: 2000
-primary_agent: "qwen3-coder:30b"
-sub_agent: "qwen3-coder:30b"
+# primary_agent: "qwen3-coder:30b"
+# primary_agent: "google/gemma-3-27b-it:free"  # free but rejects RLM's system prompt
+primary_agent: "deepseek-coder-v2:16b"
+sub_agent: "qwen2.5-coder:7b"
 max_money_spent: 1.0
 # API retry / timeout
 api_max_retries: 3
-api_timeout_ms: 120000
+api_timeout_ms: 600000

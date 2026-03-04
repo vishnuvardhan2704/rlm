@@ -53,8 +53,20 @@ Thumbs.db
 *.swp
 *.swo
 
-# Project specific
+# Project specific — runtime output
 logs/
+data/
+
+# Project specific — user-local files (not part of the distributed package)
 run_local.py
 app/server.py
 app/index.html
+
+# Agent / AI IDE tools (not part of the project)
+.agents/
+.gemini/
+.claude/
+.cursor/
+
+# Lock files (regenerated on install)
+uv.lock

@@ -73,7 +73,7 @@ export async function subagent(
     logger.logAgentStart();
 
     const model_name = subagent_depth == 0 ? PRIMARY_AGENT : SUB_AGENT;
-    const is_leaf_agent = subagent_depth == MAX_DEPTH;
+    const is_sub_agent = subagent_depth > 0;
     let stdoutBuffer = "";
 
     const pyodide = await loadPyodide({
@@ -89,22 +89,61 @@ export async function subagent(
             stdoutBuffer += "\nError: MAXIMUM DEPTH REACHED. You must solve this task on your own without calling llm_query.\n";
             throw new Error("MAXIMUM DEPTH REACHED. You must solve this task on your own without calling llm_query.");
         }
-        // if (context.length < 1000) {
-        //     stdoutBuffer += `\nError: Context passed to llm_query is too short (${context.length} chars). This likely means you forgot to attach the actual context/data. Make sure you include the relevant context when calling llm_query().\n`;
-        //     throw new Error(`Context too short (${context.length} chars). Ensure you have attached the context to llm_query().`);
-        // }
         console.log("↳ llm_query called");
         const output = await subagent(context, subagent_depth + 1, logger.run_id);
-        return output;
+
+        // Fix 3: Validate return type — detect suspect/garbage results
+        if (output === null || output === undefined) {
+            console.log(chalk.yellow("  ⚠ llm_query returned null/undefined — converting to empty dict"));
+            return pyodide.toPy({});
+        }
+        if (typeof output === 'string') {
+            const lower = output.toLowerCase();
+            const suspectPhrases = ['no relevant', 'no meaningful', 'does not contain', 'no data', 'cannot determine', 'unable to'];
+            if (suspectPhrases.some(p => lower.includes(p))) {
+                console.log(chalk.yellow(`  ⚠ llm_query returned suspect string: "${output.substring(0, 80)}..." — passing through but flagged`));
+            }
+        }
+        // Convert JS objects to native Python types so set(), dict.items(), etc. work
+        try {
+            return pyodide.toPy(output);
+        } catch {
+            return output;
+        }
     };
     pyodide.globals.set("llm_query", llm_query);
+
+    // map_query is defined natively in Python inside setup_code below
 
     // Initialize context
     // We use JSON.stringify to safely embed the string into Python code
     const setup_code = `
+import re
+import json
+import math
+import datetime
+import collections
+import asyncio
+from typing import *
+
 context = ${JSON.stringify(context)}
 __final_result__ = None
 __final_result_set__ = False
+
+async def map_query(query, data, chunk_size=5000):
+    """Split data into chunks, send each to a sub-agent, return list of results."""
+    chunks = [data[i:i+chunk_size] for i in range(0, len(data), chunk_size)]
+    tasks = [llm_query(f"Question/Task: {query}\\n\\n--- TEXT CHUNK {i+1} of {len(chunks)} ---\\n{chunk}") for i, chunk in enumerate(chunks)]
+    results = await asyncio.gather(*tasks)
+    # Filter out suspect results (empty strings, None, etc.)
+    filtered = []
+    for r in results:
+        if r is None or r == '' or r == {}:
+            continue
+        if isinstance(r, str) and any(p in r.lower() for p in ['no relevant', 'no meaningful', 'does not contain']):
+            continue
+        filtered.append(r)
+    return filtered if filtered else list(results)
 
 def FINAL(x):
     global __final_result__, __final_result_set__
@@ -115,12 +154,20 @@ def FINAL(x):
 
     const initial_code = `
 print("Context type: ", type(context))
-print(f"Context length: {len(context) if hasattr(context, '__len__') else 'N/A'}")
+print(f"Context length: {len(context) if hasattr(context, '__len__') else 'N/A'} characters")
 
-if len(context) > 500:
-    print(f"First 500 characters of str(context): ", str(context)[:500])
-    print("---")
-    print(f"Last 500 characters of str(context): ", str(context)[-500:])
+if len(context) > 20000:
+    print("================================================================")
+    print(f"WARNING: The context is REALLY LARGE ({len(context)} characters).")
+    print("You are only seeing a 500-character preview below.")
+    print("DO NOT GUESS the answer based on this preview.")
+    print("You MUST use Python to explore the data. For large texts,")
+    print("use the built-in map_query function (DO NOT import it):")
+    print("   results = await map_query('your question', context)")
+    print("================================================================")
+    print(f"First 250 chars preview: ", str(context)[:250])
+    print("...")
+    print(f"Last 250 chars preview: ", str(context)[-250:])
 else:
     print(f"Context: ", context)
 `
@@ -160,12 +207,26 @@ Output:\n${stdoutBuffer.trim()}
         }
     });
 
+    let lastCodeHash = "";
+    let consecutiveErrors = 0;
+    const MAX_CONSECUTIVE_ERRORS = 3;
+    let repeatCount = 0;
+    const MAX_REPEATS = 2;
+    let finalRejectCount = 0;
+
+    function simpleHash(s: string): string {
+        // Normalize: strip whitespace and comments for comparison
+        return s.replace(/\s+/g, " ").replace(/#[^\n]*/g, "").trim();
+    }
+
     for (let i = 0; i < MAX_CALLS; i++) {
         const llmCallStart = now();
+        logger.logThinking(i + 1);
         const llmSpinner = startSpinner("Generating code...");
-        const { code, success, message, usage } = await generate_code(messages, model_name, is_leaf_agent, {
+        const { code, success, message, usage } = await generate_code(messages, model_name, is_sub_agent, {
             maxRetries: API_MAX_RETRIES,
             timeout: API_TIMEOUT_MS,
+            maxTokens: MAX_COMPLETION_TOKENS,
         });
         const llmCallEnd = now();
         messages.push(message);
@@ -187,18 +248,59 @@ Output:\n${stdoutBuffer.trim()}
         llmSpinner.success("Code generated");
 
         if (!success) {
+            consecutiveErrors++;
             logger.logStep({
                 step: i + 1, code, reasoning: message.reasoning, usage,
                 timestamps: { llm_call_start: llmCallStart, llm_call_end: llmCallEnd },
             });
 
+            if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                console.error(chalk.red(`✖ ${MAX_CONSECUTIVE_ERRORS} consecutive failures — stopping agent`));
+                logger.logAgentEnd();
+                throw new Error(`Agent stopped: ${MAX_CONSECUTIVE_ERRORS} consecutive code extraction failures. The model may not be capable enough for this task.`);
+            }
+
             messages.push({
                 "role": "user",
-                "content": "Error: We could not extract code because you may not have used repl block!"
+                "content": "Error: We could not extract code because you may not have used repl block! You MUST wrap your Python code in ```repl ... ``` tags."
 
             });
             continue
         }
+
+        // --- GUARDRAIL: Detect repeated code ---
+        const currentHash = simpleHash(code);
+        if (currentHash === lastCodeHash) {
+            repeatCount++;
+            if (repeatCount >= MAX_REPEATS) {
+                console.error(chalk.yellow(`⚠ Code repeated ${repeatCount} times — forcing progress`));
+                messages.push({
+                    "role": "user",
+                    "content": "WARNING: You have generated the SAME code multiple times. You MUST NOT repeat previous code. The context has already been inspected. Now write NEW code that actually solves the task. If the context is short, just answer directly with FINAL(). If it is long, use llm_query() to analyze chunks. DO NOT print context info again."
+                });
+                lastCodeHash = "";
+                repeatCount = 0;
+                continue;
+            }
+        } else {
+            repeatCount = 0;
+        }
+        lastCodeHash = currentHash;
+
+        // --- GUARDRAIL: Detect empty code ---
+        const strippedCode = code.replace(/\s+/g, "").replace(/#[^\n]*/g, "");
+        if (strippedCode.length < 5) {
+            console.error(chalk.yellow(`⚠ Empty or trivial code block detected — asking model to try again`));
+            messages.push({
+                "role": "user",
+                "content": "Error: Your code block was empty or contained no meaningful code. You MUST write actual Python code to analyze the context. Start by examining what is in the `context` variable, then write code to solve the task. Use print() to see intermediate results."
+            });
+            continue;
+        }
+
+        // Reset consecutive errors on successful code extraction
+        consecutiveErrors = 0;
+
         // Reset stdout buffer for this execution
         stdoutBuffer = "";
 
@@ -224,17 +326,44 @@ Output:\n${stdoutBuffer.trim()}
 
         const finalResultSet = pyodide.globals.get("__final_result_set__");
         if (finalResultSet) {
-            logger.logStep({ step: i + 1, code, reasoning: message.reasoning, usage, timestamps: stepTimestamps });
             let result = pyodide.globals.get("__final_result__");
             if (result && typeof result.toJs === 'function') {
                 result = result.toJs();
             }
+
+            // --- GUARDRAIL: Reject garbage FINAL results ---
+            const resultStr = JSON.stringify(result) ?? "";
+            const isTrivial = resultStr.length < 10 || resultStr === "null" || resultStr === "{}" || resultStr === "[]" || resultStr === '""';
+            if (isTrivial && finalRejectCount < 2) {
+                finalRejectCount++;
+                console.error(chalk.yellow(`⚠ FINAL rejected (attempt ${finalRejectCount}/2): trivial result "${resultStr}"`));
+                await pyodide.runPythonAsync("__final_result_set__ = False\n__final_result__ = None");
+                messages.push({
+                    "role": "user",
+                    "content": `Output: ${truncatedText}\n\nERROR: Your FINAL() result was empty or trivial: ${resultStr}. This is NOT acceptable. You MUST actually read and analyze the context variable before answering. The context has ${context.length.toLocaleString()} characters. Use llm_query() to analyze chunks of the context, or use Python string operations to extract information. Do NOT hardcode or fabricate answers.`
+                });
+                continue;
+            }
+
+            logger.logStep({ step: i + 1, code, reasoning: message.reasoning, usage, timestamps: stepTimestamps });
             logger.logFinalResult(result);
             logger.logAgentEnd();
             return result;
         }
 
         const hasError = stdoutBuffer.includes("Error");
+        if (hasError) {
+            consecutiveErrors++;
+            if (consecutiveErrors >= MAX_CONSECUTIVE_ERRORS) {
+                console.error(chalk.red(`✖ ${MAX_CONSECUTIVE_ERRORS} consecutive runtime errors — stopping agent`));
+                logger.logStep({ step: i + 1, code, output: truncatedText, hasError, reasoning: message.reasoning, usage, timestamps: stepTimestamps });
+                logger.logAgentEnd();
+                throw new Error(`Agent stopped: ${MAX_CONSECUTIVE_ERRORS} consecutive runtime errors. The model cannot fix its code.`);
+            }
+        } else {
+            consecutiveErrors = 0;
+        }
+
         logger.logStep({
             step: i + 1,
             code,

@@ -95,6 +95,17 @@ export class Logger {
         });
     }
 
+    logThinking(step: number): void {
+        initPino().child({
+            run_id: this.run_id,
+            parent_run_id: this.parent_run_id,
+            depth: this.depth,
+            step,
+        }).info({
+            event_type: "llm_start",
+        });
+    }
+
     logStep(data: Omit<StepData, "run_id" | "parent_run_id" | "depth" | "maxSteps" | "totalUsage">): void {
         const fullData: StepData = {
             run_id: this.run_id,
